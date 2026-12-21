@@ -307,8 +307,8 @@ static void bmp_render_text_row(uint8_t srow, const uint8_t *src, uint8_t avail,
     }
 }
 
-// Write a cc65 string literal (PETSCII) to Screen/Bitmap RAM at (row, col)
-static void draw_str_at(uint8_t row, uint8_t col, const char *s, uint8_t rev, uint8_t color, uint8_t max_len) {
+// Shared helper to write a PETSCII literal or pure ASCII string to Screen/Bitmap RAM at (row, col)
+static void draw_text_at(uint8_t row, uint8_t col, const char *s, uint8_t rev, uint8_t color, uint8_t max_len, uint8_t is_petscii) {
     uint8_t i = 0;
     uint8_t max_w;
     if (col >= screen_cols) return;
@@ -320,8 +320,10 @@ static void draw_str_at(uint8_t row, uint8_t col, const char *s, uint8_t rev, ui
         uint8_t *scr = &SCREEN_MEM[offset];
         uint8_t *colp = &COLOR_MEM[offset];
         while (*s && i < max_w) {
-            uint8_t asc = petscii_to_ascii_char((uint8_t)*s++);
-            uint8_t sc = ascii_to_scrcode[asc];
+            uint8_t asc = (uint8_t)*s++;
+            uint8_t sc;
+            if (is_petscii) asc = petscii_to_ascii_char(asc);
+            sc = ascii_to_scrcode[asc];
             if (rev) sc |= 0x80;
             scr[i]  = sc;
             colp[i] = color;
@@ -329,38 +331,22 @@ static void draw_str_at(uint8_t row, uint8_t col, const char *s, uint8_t rev, ui
         }
     } else {
         while (*s && i < max_w) {
-            uint8_t asc = petscii_to_ascii_char((uint8_t)*s++);
+            uint8_t asc = (uint8_t)*s++;
+            if (is_petscii) asc = petscii_to_ascii_char(asc);
             gfx_put_char(row, col + i, asc, rev, color);
             ++i;
         }
     }
 }
 
+// Write a cc65 string literal (PETSCII) to Screen/Bitmap RAM at (row, col)
+static void draw_str_at(uint8_t row, uint8_t col, const char *s, uint8_t rev, uint8_t color, uint8_t max_len) {
+    draw_text_at(row, col, s, rev, color, max_len, 1);
+}
+
 // Write a pure ASCII string (e.g. filename or document text) to Screen/Bitmap RAM at (row, col)
 static void draw_ascii_at(uint8_t row, uint8_t col, const char *s, uint8_t rev, uint8_t color, uint8_t max_len) {
-    uint8_t i = 0;
-    uint8_t max_w;
-    if (col >= screen_cols) return;
-    max_w = screen_cols - col;
-    if (max_len < max_w) max_w = max_len;
-
-    if (display_mode == DISP_40) {
-        uint16_t offset = row_offsets[row] + col;
-        uint8_t *scr = &SCREEN_MEM[offset];
-        uint8_t *colp = &COLOR_MEM[offset];
-        while (*s && i < max_w) {
-            uint8_t sc = ascii_to_scrcode[(uint8_t)*s++];
-            if (rev) sc |= 0x80;
-            scr[i]  = sc;
-            colp[i] = color;
-            ++i;
-        }
-    } else {
-        while (*s && i < max_w) {
-            gfx_put_char(row, col + i, (uint8_t)*s++, rev, color);
-            ++i;
-        }
-    }
+    draw_text_at(row, col, s, rev, color, max_len, 0);
 }
 
 static void fill_row(uint8_t row, uint8_t scrcode, uint8_t color) {
@@ -621,44 +607,31 @@ static uint8_t adjust_viewport(void) {
     return 3;
 }
 
-// Fast 1-row screen scroll up (rows 2..23 -> rows 1..22) and render newly revealed bottom row 23
-static void scroll_screen_up_one(void) {
-    // Un-highlight cursor on the old bottom row (which was row 23, now moving to row 22)
-    render_single_row(23, cur_line - 1);
+// Fast 1-row screen scroll (down=0: rows 2..23 -> 1..22; down=1: rows 1..22 -> 2..23)
+static void scroll_screen_one(uint8_t down) {
+    uint8_t target_srow = down ? 1 : 23;
+    uint16_t old_line   = down ? (cur_line + 1) : (cur_line - 1);
+    uint16_t scr_src    = down ? 40 : 80;
+    uint16_t scr_dst    = down ? 80 : 40;
+    uint16_t bmp_src    = down ? 320 : 640;
+    uint16_t bmp_dst    = down ? 640 : 320;
+
+    // Un-highlight cursor on the old edge row before shifting
+    render_single_row(target_srow, old_line);
     if (display_mode == DISP_40) {
-        memmove(&SCREEN_MEM[40], &SCREEN_MEM[80], 22 * 40);
-        memmove(&COLOR_MEM[40],  &COLOR_MEM[80],  22 * 40);
+        memmove(&SCREEN_MEM[scr_dst], &SCREEN_MEM[scr_src], 22 * 40);
+        memmove(&COLOR_MEM[scr_dst],  &COLOR_MEM[scr_src],  22 * 40);
     } else if (reu_present) {
         // Use 16MB REU Bank 0 ($0100..$1FFF) as a 1-byte/cycle DMA blitter (~15ms for 7,040 bytes!)
-        reu_stash(&BITMAP_MEM[640], 0, 0x0500, 22 * 320);
-        reu_fetch(&BITMAP_MEM[320], 0, 0x0500, 22 * 320);
-        reu_stash(&SCREEN_MEM[80],  0, 0x0100, 22 * 40);
-        reu_fetch(&SCREEN_MEM[40],  0, 0x0100, 22 * 40);
+        reu_stash(&BITMAP_MEM[bmp_src], 0, 0x0500, 22 * 320);
+        reu_fetch(&BITMAP_MEM[bmp_dst], 0, 0x0500, 22 * 320);
+        reu_stash(&SCREEN_MEM[scr_src], 0, 0x0100, 22 * 40);
+        reu_fetch(&SCREEN_MEM[scr_dst], 0, 0x0100, 22 * 40);
     } else {
-        memmove(&BITMAP_MEM[320], &BITMAP_MEM[640], 22 * 320);
-        memmove(&SCREEN_MEM[40],  &SCREEN_MEM[80],  22 * 40);
+        memmove(&BITMAP_MEM[bmp_dst], &BITMAP_MEM[bmp_src], 22 * 320);
+        memmove(&SCREEN_MEM[scr_dst], &SCREEN_MEM[scr_src], 22 * 40);
     }
-    render_single_row(23, cur_line);
-    update_top_bar_pos();
-}
-
-// Fast 1-row screen scroll down (rows 1..22 -> rows 2..23) and render newly revealed top row 1
-static void scroll_screen_down_one(void) {
-    // Un-highlight cursor on the old top row (which was row 1, now moving to row 2)
-    render_single_row(1, cur_line + 1);
-    if (display_mode == DISP_40) {
-        memmove(&SCREEN_MEM[80], &SCREEN_MEM[40], 22 * 40);
-        memmove(&COLOR_MEM[80],  &COLOR_MEM[40],  22 * 40);
-    } else if (reu_present) {
-        reu_stash(&BITMAP_MEM[320], 0, 0x0500, 22 * 320);
-        reu_fetch(&BITMAP_MEM[640], 0, 0x0500, 22 * 320);
-        reu_stash(&SCREEN_MEM[40],  0, 0x0100, 22 * 40);
-        reu_fetch(&SCREEN_MEM[80],  0, 0x0100, 22 * 40);
-    } else {
-        memmove(&BITMAP_MEM[640], &BITMAP_MEM[320], 22 * 320);
-        memmove(&SCREEN_MEM[80],  &SCREEN_MEM[40],  22 * 40);
-    }
-    render_single_row(1, cur_line);
+    render_single_row(target_srow, cur_line);
     update_top_bar_pos();
 }
 
@@ -986,9 +959,9 @@ static void move_cursor_vert_fast(uint16_t old_line) {
         render_viewport();
     } else if (!wrap_mode) {
         if (scroll_res == 1) {
-            scroll_screen_up_one();
+            scroll_screen_one(0);
         } else if (scroll_res == 2) {
-            scroll_screen_down_one();
+            scroll_screen_one(1);
         } else {
             uint8_t old_srow = (uint8_t)(VIEW_TOP_ROW + (old_line - view_top_line));
             uint8_t new_srow = (uint8_t)(VIEW_TOP_ROW + (cur_line - view_top_line));
