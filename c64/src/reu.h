@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define MAX_LINES 2048
+#define MAX_LINES 1024
 #define MAX_LINE_LEN 254
 
 // Line Slot Format in REU (256 bytes per slot):
