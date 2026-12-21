@@ -498,16 +498,146 @@ static uint8_t get_line_color(const LineSlot *slot) {
     return COLOR_GREEN;
 }
 
+static uint8_t is_word_char(uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+// Computes per-character Obsidian Markdown inline colors for [start_col .. start_col + vis_len - 1]
+// Bold (**..** / __..__): White; Italics (*..* / _.._): Cyan; Underline (<u>..</u>): Yellow
+static uint8_t compute_vis_colors(const LineSlot *slot, uint8_t start_col, uint8_t vis_len, uint8_t base_col, uint8_t *vis_cols) {
+    const uint8_t *txt = (const uint8_t *)slot->text;
+    uint8_t len = slot->len;
+    uint8_t end_col = start_col + vis_len;
+    uint8_t has_inline = 0;
+    uint8_t i = 0;
+
+    if (vis_len == 0) return 0;
+    memset(vis_cols, base_col, vis_len);
+
+    while (i < len) {
+        uint8_t c = txt[i];
+        uint8_t span_end = 0;
+        uint8_t span_col = base_col;
+        uint8_t next_i = i + 1;
+
+        if (c == '<' && i + 6 < len && (txt[i + 1] == 'u' || txt[i + 1] == 'U') && txt[i + 2] == '>') {
+            uint8_t j;
+            for (j = i + 3; j + 3 < len; ++j) {
+                if (txt[j] == '<' && txt[j + 1] == '/' && (txt[j + 2] == 'u' || txt[j + 2] == 'U') && txt[j + 3] == '>') {
+                    span_end = j + 3;
+                    span_col = COLOR_YELLOW;
+                    next_i = j + 4;
+                    break;
+                }
+            }
+        } else if ((c == '*' || c == '_') && i + 3 < len && txt[i + 1] == c) {
+            uint8_t j;
+            for (j = i + 2; j + 1 < len; ++j) {
+                if (txt[j] == c && txt[j + 1] == c) {
+                    span_end = j + 1;
+                    span_col = COLOR_WHITE;
+                    next_i = j + 2;
+                    break;
+                }
+            }
+        } else if ((c == '*' || c == '_') && i + 2 < len) {
+            uint8_t ok = 1;
+            if (i == 0 && txt[1] == ' ') ok = 0;
+            if (c == '_' && i > 0 && is_word_char(txt[i - 1])) ok = 0;
+            if (ok) {
+                uint8_t j;
+                for (j = i + 1; j < len; ++j) {
+                    if (txt[j] == c) {
+                        if (j + 1 < len && txt[j + 1] == c) {
+                            ++j;
+                            continue;
+                        }
+                        if (c == '_' && j + 1 < len && is_word_char(txt[j + 1])) continue;
+                        span_end = j;
+                        span_col = COLOR_CYAN;
+                        next_i = j + 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (span_col != base_col) {
+            uint8_t s = (i > start_col) ? i : start_col;
+            uint8_t e = (span_end < end_col) ? (span_end + 1) : end_col;
+            uint8_t k;
+            for (k = s; k < e; ++k) {
+                vis_cols[k - start_col] = span_col;
+            }
+            has_inline = 1;
+        }
+        i = next_i;
+    }
+    return has_inline;
+}
+
+static void render_slot_span(uint8_t srow, const LineSlot *slot, uint8_t sub_offset, uint8_t avail, int8_t cursor_col, uint8_t lcol) {
+    uint8_t vis_cols[80];
+    uint8_t vis_len = (avail > screen_cols) ? screen_cols : avail;
+    uint8_t has_inline = compute_vis_colors(slot, sub_offset, vis_len, lcol, vis_cols);
+    const uint8_t *src = (const uint8_t *)&slot->text[sub_offset];
+
+    if (display_mode == DISP_40) {
+        uint16_t roff = row_offsets[srow];
+        uint8_t *scr  = &SCREEN_MEM[roff];
+        uint8_t *colp = &COLOR_MEM[roff];
+        uint8_t col;
+
+        if (vis_len > 0) {
+            memcpy(colp, vis_cols, vis_len);
+        }
+        if (vis_len < 40) {
+            memset(&colp[vis_len], lcol, 40 - vis_len);
+        }
+        for (col = 0; col < vis_len; ++col) {
+            scr[col] = ascii_to_scrcode[src[col]];
+        }
+        if (vis_len < 40) {
+            memset(&scr[vis_len], 32, 40 - vis_len);
+        }
+        if (cursor_col >= 0 && (uint8_t)cursor_col < 40) {
+            uint8_t cpos = (uint8_t)cursor_col;
+            scr[cpos] ^= 0x80;
+            colp[cpos] = COLOR_LIGHTGREEN;
+        }
+    } else {
+        if (display_mode == DISP_64) {
+            bmp64_render_text_row(srow, src, avail, lcol, cursor_col);
+        } else {
+            bmp_render_text_row(srow, src, avail, lcol, cursor_col);
+        }
+        if (has_inline) {
+            uint8_t *scr = &SCREEN_MEM[row_offsets[srow]];
+            uint8_t i;
+            for (i = 0; i < vis_len; ++i) {
+                if (vis_cols[i] != lcol && (int8_t)i != cursor_col) {
+                    uint8_t cb = (uint8_t)((vis_cols[i] << 4) | COLOR_BLACK);
+                    if (display_mode == DISP_80) {
+                        scr[i >> 1] = cb;
+                    } else {
+                        uint8_t sub = i & 7;
+                        uint8_t cell = (uint8_t)(((i >> 3) * 5) + bmp64_c0_off[sub]);
+                        scr[cell] = cb;
+                        if (bmp64_mask1[sub]) scr[cell + 1] = cb;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Renders a single screen row (srow = 1..23) in horizontal-scroll mode for document line dline
 static void render_single_row(uint8_t srow, uint16_t dline) {
-    uint16_t roff;
-    uint8_t *scr;
-    uint8_t *colp;
     const LineSlot *slot;
     uint8_t lcol;
-    uint8_t col;
     uint8_t len;
-    const uint8_t *txt;
+    uint8_t avail;
+    int8_t cpos = -1;
 
     if (srow < VIEW_TOP_ROW || srow > VIEW_BOT_ROW) return;
 
@@ -530,50 +660,12 @@ static void render_single_row(uint8_t srow, uint16_t dline) {
 
     lcol = get_line_color(slot);
     len = slot->len;
-    txt = (const uint8_t *)slot->text;
-
-    if (display_mode == DISP_40) {
-        roff = row_offsets[srow];
-        scr  = &SCREEN_MEM[roff];
-        colp = &COLOR_MEM[roff];
-        memset(colp, lcol, 40);
-
-        if (view_left_col >= len) {
-            memset(scr, 32, 40);
-        } else {
-            uint8_t avail = len - view_left_col;
-            const uint8_t *src = &txt[view_left_col];
-            if (avail > 40) avail = 40;
-            for (col = 0; col < avail; ++col) {
-                scr[col] = ascii_to_scrcode[src[col]];
-            }
-            if (avail < 40) {
-                memset(&scr[avail], 32, 40 - avail);
-            }
-        }
-
-        // Highlight cursor if this is the active line and cursor is visible horizontally
-        if (dline == cur_line && cur_col >= view_left_col) {
-            uint8_t cpos = cur_col - view_left_col;
-            if (cpos < 40) {
-                scr[cpos] ^= 0x80;
-                colp[cpos] = COLOR_LIGHTGREEN;
-            }
-        }
-    } else {
-        uint8_t avail = (view_left_col < len) ? (len - view_left_col) : 0;
-        const uint8_t *src = &txt[view_left_col];
-        int8_t cpos = -1;
-        if (dline == cur_line && cur_col >= view_left_col) {
-            uint8_t cp = cur_col - view_left_col;
-            if (cp < screen_cols) cpos = (int8_t)cp;
-        }
-        if (display_mode == DISP_64) {
-            bmp64_render_text_row(srow, src, avail, lcol, cpos);
-        } else {
-            bmp_render_text_row(srow, src, avail, lcol, cpos);
-        }
+    avail = (view_left_col < len) ? (len - view_left_col) : 0;
+    if (dline == cur_line && cur_col >= view_left_col) {
+        uint8_t cp = cur_col - view_left_col;
+        if (cp < screen_cols) cpos = (int8_t)cp;
     }
+    render_slot_span(srow, slot, view_left_col, avail, cpos, lcol);
 }
 
 // Adjusts view_top_line and view_left_col so (cur_line, cur_col) is inside the viewport.
@@ -746,34 +838,8 @@ static uint8_t find_wrap_pos(uint8_t col, const uint8_t *starts, uint8_t nrows, 
 
 // Renders one wrapped span (`sub_offset`, `chunk_len`) of `slot` onto screen row `srow`
 static void render_wrap_chunk(uint8_t srow, const LineSlot *slot, uint8_t sub_offset, uint8_t chunk_len, int8_t cursor_col, uint8_t lcol) {
-    const uint8_t *src = (const uint8_t *)&slot->text[sub_offset];
-
     if (srow < VIEW_TOP_ROW || srow > VIEW_BOT_ROW) return;
-
-    if (display_mode == DISP_40) {
-        uint16_t roff = row_offsets[srow];
-        uint8_t *scr  = &SCREEN_MEM[roff];
-        uint8_t *colp = &COLOR_MEM[roff];
-        uint8_t col;
-
-        memset(colp, lcol, 40);
-        for (col = 0; col < chunk_len; ++col) {
-            scr[col] = ascii_to_scrcode[src[col]];
-        }
-        if (chunk_len < 40) {
-            memset(&scr[chunk_len], 32, 40 - chunk_len);
-        }
-
-        if (cursor_col >= 0) {
-            uint8_t cpos = (uint8_t)cursor_col;
-            scr[cpos] ^= 0x80;
-            colp[cpos] = COLOR_LIGHTGREEN;
-        }
-    } else if (display_mode == DISP_64) {
-        bmp64_render_text_row(srow, src, chunk_len, lcol, cursor_col);
-    } else {
-        bmp_render_text_row(srow, src, chunk_len, lcol, cursor_col);
-    }
+    render_slot_span(srow, slot, sub_offset, chunk_len, cursor_col, lcol);
 }
 
 // Renders all visible wrapped rows of `slot` starting at `start_srow` using precomputed `starts[0..nrows]`
