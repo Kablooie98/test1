@@ -34,7 +34,8 @@ $CC65Args += @(
     "$Root\c64\src\font.c",
     "$Root\c64\src\reu.c",
     "$Root\c64\src\net_acia.c",
-    "$Root\c64\src\disk.c"
+    "$Root\c64\src\disk.c",
+    "$Root\c64\src\bmp64_asm.s"
 )
 & $CC65 @CC65Args
 

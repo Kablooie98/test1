@@ -53,6 +53,7 @@ static uint8_t screen_cols  = 40;
 
 static char current_filename[48] = "welcome.md";
 static uint8_t doc_modified = 0;
+static uint8_t top_bar_dirty = 1;
 static uint8_t wrap_mode = WRAP_NONE; // 0 = Horizontal Scroll, 1 = Soft Wrap, 2 = Word Wrap
 
 static uint16_t cur_line = 0;
@@ -226,66 +227,28 @@ static void gfx_xor_cursor(uint8_t srow, uint8_t col, uint8_t color) {
     }
 }
 
+// Fast 6502 assembly renderer for 64-column 5x8 groups (8 chars -> 40 bytes of bitmap RAM)
+extern void __fastcall__ bmp64_render_groups(uint8_t *bmp, const uint8_t *src, uint8_t avail);
+
 // Renders a 64-column text row by packing 8 characters per 5 8x8 bitmap cells and bulk-clearing trailing spaces
 static void bmp64_render_text_row(uint8_t srow, const uint8_t *src, uint8_t avail, uint8_t lcol, int8_t cursor_col) {
     uint8_t *bmp = &BITMAP_MEM[bmp_row_offsets[srow]];
     uint8_t *scr = &SCREEN_MEM[row_offsets[srow]];
     uint8_t col_byte = (uint8_t)((lcol << 4) | COLOR_BLACK);
     uint8_t groups;
-    uint8_t g, k;
-    uint8_t cbuf[8];
+    uint8_t used_cells;
 
     memset(scr, col_byte, 40);
 
     if (avail > 64) avail = 64;
-    groups = (uint8_t)((avail + 7) >> 3);
-
-    for (g = 0; g < groups; ++g) {
-        if (avail >= 8) {
-            cbuf[0] = src[0] & 0x7F;
-            cbuf[1] = src[1] & 0x7F;
-            cbuf[2] = src[2] & 0x7F;
-            cbuf[3] = src[3] & 0x7F;
-            cbuf[4] = src[4] & 0x7F;
-            cbuf[5] = src[5] & 0x7F;
-            cbuf[6] = src[6] & 0x7F;
-            cbuf[7] = src[7] & 0x7F;
-            src += 8;
-            avail -= 8;
-        } else {
-            for (k = 0; k < avail; ++k) {
-                cbuf[k] = src[k] & 0x7F;
-            }
-            for (; k < 8; ++k) {
-                cbuf[k] = 0x20;
-            }
-            avail = 0;
-        }
-
-        for (k = 0; k < 8; ++k) {
-            const uint8_t *ft = font5x8_rows[k];
-            uint8_t p0 = ft[cbuf[0]];
-            uint8_t p1 = ft[cbuf[1]];
-            uint8_t p2 = ft[cbuf[2]];
-            uint8_t p3 = ft[cbuf[3]];
-            uint8_t p4 = ft[cbuf[4]];
-            uint8_t p5 = ft[cbuf[5]];
-            uint8_t p6 = ft[cbuf[6]];
-            uint8_t p7 = ft[cbuf[7]];
-            bmp[k]      = (uint8_t)((p0 << 3) | (p1 >> 2));
-            bmp[8 + k]  = (uint8_t)((p1 << 6) | (p2 << 1) | (p3 >> 4));
-            bmp[16 + k] = (uint8_t)((p3 << 4) | (p4 >> 1));
-            bmp[24 + k] = (uint8_t)((p4 << 7) | (p5 << 2) | (p6 >> 3));
-            bmp[32 + k] = (uint8_t)((p6 << 5) | p7);
-        }
-        bmp += 40;
+    if (avail > 0) {
+        bmp64_render_groups(bmp, src, avail);
     }
 
-    {
-        uint8_t used_cells = (uint8_t)((groups << 2) + groups);
-        if (used_cells < 40) {
-            memset(bmp, 0x00, (uint16_t)(40 - used_cells) << 3);
-        }
+    groups = (uint8_t)((avail + 7) >> 3);
+    used_cells = (uint8_t)((groups << 2) + groups);
+    if (used_cells < 40) {
+        memset(bmp + ((uint16_t)used_cells << 3), 0x00, (uint16_t)(40 - used_cells) << 3);
     }
 
     if (cursor_col >= 0 && (uint8_t)cursor_col < 64) {
@@ -504,6 +467,7 @@ static void draw_top_bar_full(void) {
         draw_str_at(0, 71, mode_long, 1, COLOR_LIGHTGREEN, 9);
     }
     update_top_bar_pos();
+    top_bar_dirty = 0;
 }
 
 static void draw_bottom_bar(void) {
@@ -925,7 +889,11 @@ static void render_viewport(void) {
         }
     }
 
-    draw_top_bar_full();
+    if (top_bar_dirty) {
+        draw_top_bar_full();
+    } else {
+        update_top_bar_pos();
+    }
 }
 
 // Fast update when only the current line (or cursor horizontally on current line) changed!
@@ -1314,10 +1282,12 @@ static void action_server_browser(void) {
             } else {
                 editor_set_status("Download failed!");
             }
+            top_bar_dirty = 1;
             render_viewport();
             return;
         } else if (k == 0x5F || k == 0x03 || k == 0x1B) { // Left-arrow, STOP, or ESC -> Cancel
             editor_set_status("Canceled server browser.");
+            top_bar_dirty = 1;
             render_viewport();
             return;
         }
@@ -1358,6 +1328,7 @@ static void action_load_file(void) {
             doc_modified = 0;
             load_active_line();
             editor_set_status("Loaded from Windows Server!");
+            top_bar_dirty = 1;
             render_viewport();
             return;
         } else if (res == 2) {
@@ -1381,6 +1352,7 @@ static void action_load_file(void) {
         doc_modified = 0;
         load_active_line();
         editor_set_status("Loaded from C64 Drive 8.");
+        top_bar_dirty = 1;
         render_viewport();
     } else {
         editor_set_status("File not found (press F5 for list)");
@@ -1595,6 +1567,7 @@ static void action_help_screen(void) {
     editor_set_status("Press ANY KEY to return to editor...");
     (void)cgetc();
     editor_set_status("F1:Load F2:Help F3:Save F5:Srv F7:Wrap");
+    top_bar_dirty = 1;
     render_viewport();
 }
 
@@ -1715,6 +1688,7 @@ void editor_run(void) {
                     font_set_video_mode(0);
                     editor_set_status("Display: 40-Column Hardware Text Mode");
                 }
+                top_bar_dirty = 1;
                 render_viewport();
                 break;
 
@@ -1900,6 +1874,7 @@ void editor_run(void) {
                 } else {
                     editor_set_status("Mode: 254-Col Horizontal Scroll");
                 }
+                top_bar_dirty = 1;
                 render_viewport();
                 break;
 
