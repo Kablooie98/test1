@@ -7,7 +7,7 @@ A Markdown text editor for the Commodore 64 with 40-, 64-, and 80-column display
 - **Three Display Modes** (switchable at runtime with `C=+8` / `Tab+8`):
   - **40-Column** hardware text mode with a custom `$1800-$1FFF` charset patched with Markdown glyphs
   - **64-Column** 320x200 hi-res bitmap mode (`5x8` font with 6502 assembly row packing)
-  - **80-Column** 320x200 hi-res bitmap mode (`4x8` font)
+  - **80-Column** 320x200 hi-res bitmap mode (`4x8` font with 6502 assembly row packing)
 - **Wrap Modes** (cycle with `F7`):
   - 254-column horizontal scroll
   - Soft wrap
@@ -17,7 +17,7 @@ A Markdown text editor for the Commodore 64 with 40-, 64-, and 80-column display
 
 ## Project Structure
 
-- `c64/` — C64 editor source (`src/main.c`, `src/editor.c`, `src/bmp64_asm.s`, `src/font.c`, `src/reu.c`, `src/net_acia.c`, `src/disk.c`), linker config (`c64md.cfg`), and VICE config/keymap (`vice.ini`, `c64md_sym.vkm`)
+- `c64/` — C64 editor source (`src/main.c`, `src/editor.c`, `src/bmp64_asm.s`, `src/bmp80_asm.s`, `src/font.c`, `src/reu.c`, `src/net_acia.c`, `src/disk.c`), linker config (`c64md.cfg`), and VICE config/keymap (`vice.ini`, `c64md_sym.vkm`)
 - `server/` — Windows TCP Markdown server (`MdServer.cs`) and `sample_docs/`
 - `build.ps1` — PowerShell build and launch script
 - `GTK3VICE-3.9-win64/` — Bundled VICE emulator (ignored in Git)
@@ -57,4 +57,6 @@ Build outputs are written to `build\c64md.prg`, `build\c64md.d64`, and `build\Md
 - `PgUp` / `PgDn` (`Tab+Up` / `Tab+Dn`) — Page Up / Down
 - `Ctrl+Up` / `Ctrl+Dn` — Jump to top / bottom of document
 - `HOME` / `END` (`Ctrl+Left` / `Ctrl+Right`) — Line start / end
+- `Ctrl+F` / `Ctrl+G` — Find text / Find next
+- `Ctrl+K` / `Ctrl+Y` / `Ctrl+B` — Cut / Copy / Paste line (REU clipboard)
 - `C=+1..7` (`Tab+1..7`) — Insert Markdown symbols: `` ` ``, `~`, `_`, `{`, `}`, `|`, `\`
