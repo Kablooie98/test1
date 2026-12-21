@@ -42,7 +42,6 @@ void reu_fetch(void *c64_addr, uint8_t reu_bank, uint16_t reu_offset, uint16_t l
 }
 
 static char sig_in[8];
-static LineSlot empty_slot;
 
 uint8_t reu_init(void) {
     static const char sig_out[8] = "C64MDREU";
@@ -99,13 +98,22 @@ static void free_slot(uint16_t slot_id) {
 }
 
 void doc_clear(void) {
+    static const uint8_t zero = 0;
+    uint8_t bank;
+    uint16_t offset;
     memset(slot_used, 0, sizeof(slot_used));
     next_slot_byte = 0;
 
-    memset(&empty_slot, 0, sizeof(empty_slot));
     num_lines = 1;
     line_slots[0] = alloc_slot();
-    doc_write_line(0, &empty_slot);
+    slot_to_reu(line_slots[0], &bank, &offset);
+    REU_CONTROL = 0x80; // Fix C64 address to fill 256 zero bytes into REU
+    REU_C64BASE = (uint16_t)&zero;
+    REU_REUBASE = offset;
+    REU_REUBANK = bank;
+    REU_TLEN    = sizeof(LineSlot);
+    REU_COMMAND = REU_CMD_STASH;
+    REU_CONTROL = 0x00;
 }
 
 void doc_read_line(uint16_t line_idx, LineSlot *out_slot) {

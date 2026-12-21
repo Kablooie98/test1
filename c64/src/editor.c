@@ -54,6 +54,16 @@ static uint8_t screen_cols  = 40;
 static char current_filename[48] = "welcome.md";
 static uint8_t doc_modified = 0;
 static uint8_t top_bar_dirty = 1;
+static char last_search[32] = "";
+static uint8_t has_clipboard = 0;
+#define REU_CLIP_OFFSET 0x3000
+
+static void set_doc_modified(uint8_t val) {
+    if (doc_modified != val) {
+        doc_modified = val;
+        top_bar_dirty = 1;
+    }
+}
 static uint8_t wrap_mode = WRAP_NONE; // 0 = Horizontal Scroll, 1 = Soft Wrap, 2 = Word Wrap
 
 static uint16_t cur_line = 0;
@@ -256,32 +266,25 @@ static void bmp64_render_text_row(uint8_t srow, const uint8_t *src, uint8_t avai
     }
 }
 
+// Fast 6502 assembly renderer for 80-column 4x8 cells (2 chars -> 8 bytes of bitmap RAM)
+extern void __fastcall__ bmp80_render_cells(uint8_t *bmp, const uint8_t *src, uint8_t full_cells);
+
 // Renders an 80-column text row by pairing 2 characters per 8x8 bitmap cell and bulk-clearing trailing spaces
 static void bmp_render_text_row(uint8_t srow, const uint8_t *src, uint8_t avail, uint8_t lcol, int8_t cursor_col) {
     uint8_t *bmp = &BITMAP_MEM[bmp_row_offsets[srow]];
     uint8_t *scr = &SCREEN_MEM[row_offsets[srow]];
     uint8_t col_byte = (uint8_t)((lcol << 4) | COLOR_BLACK);
     uint8_t full_cells;
-    uint8_t c;
 
     memset(scr, col_byte, 40);
 
     if (avail > 80) avail = 80;
     full_cells = avail >> 1;
 
-    for (c = 0; c < full_cells; ++c) {
-        uint8_t cL = src[0] & 0x7F;
-        uint8_t cR = src[1] & 0x7F;
-        src += 2;
-        bmp[0] = (font4x8_r0[cL] & 0xF0) | (font4x8_r0[cR] & 0x0F);
-        bmp[1] = (font4x8_r1[cL] & 0xF0) | (font4x8_r1[cR] & 0x0F);
-        bmp[2] = (font4x8_r2[cL] & 0xF0) | (font4x8_r2[cR] & 0x0F);
-        bmp[3] = (font4x8_r3[cL] & 0xF0) | (font4x8_r3[cR] & 0x0F);
-        bmp[4] = (font4x8_r4[cL] & 0xF0) | (font4x8_r4[cR] & 0x0F);
-        bmp[5] = (font4x8_r5[cL] & 0xF0) | (font4x8_r5[cR] & 0x0F);
-        bmp[6] = (font4x8_r6[cL] & 0xF0) | (font4x8_r6[cR] & 0x0F);
-        bmp[7] = (font4x8_r7[cL] & 0xF0) | (font4x8_r7[cR] & 0x0F);
-        bmp += 8;
+    if (full_cells > 0) {
+        bmp80_render_cells(bmp, src, full_cells);
+        bmp += (uint16_t)full_cells << 3;
+        src += (uint8_t)(full_cells << 1);
     }
 
     if (avail & 1) {
@@ -435,19 +438,22 @@ static void draw_top_bar_full(void) {
     fill_row(0, 32 | 0x80, COLOR_LIGHTGREEN);
     if (display_mode == DISP_40) {
         draw_str_at(0, 0, "C64-MD ", 1, COLOR_LIGHTGREEN, 7);
-        draw_ascii_at(0, 7, current_filename, 1, COLOR_LIGHTGREEN, 12);
+        draw_ascii_at(0, 7, current_filename, 1, COLOR_LIGHTGREEN, 11);
+        if (doc_modified) draw_str_at(0, 18, "*", 1, COLOR_LIGHTGREEN, 1);
         draw_str_at(0, 20, " L:0001 C:001 ", 1, COLOR_LIGHTGREEN, 14);
         draw_str_at(0, 34, net_connected ? "NET/" : "LOC/", 1, COLOR_LIGHTGREEN, 4);
         draw_str_at(0, 38, mode_short, 1, COLOR_LIGHTGREEN, 2);
     } else if (display_mode == DISP_64) {
         draw_str_at(0, 0, "C64-MD64 File: ", 1, COLOR_LIGHTGREEN, 15);
-        draw_ascii_at(0, 15, current_filename, 1, COLOR_LIGHTGREEN, 14);
+        draw_ascii_at(0, 15, current_filename, 1, COLOR_LIGHTGREEN, 13);
+        if (doc_modified) draw_str_at(0, 28, "*", 1, COLOR_LIGHTGREEN, 1);
         draw_str_at(0, 30, "  Ln:0001 Col:001 ", 1, COLOR_LIGHTGREEN, 18);
         draw_str_at(0, 48, net_connected ? "[NET]  " : "[LOC]  ", 1, COLOR_LIGHTGREEN, 7);
         draw_str_at(0, 55, mode_long, 1, COLOR_LIGHTGREEN, 9);
     } else {
         draw_str_at(0, 0, "C64-MD (80-COL)  File: ", 1, COLOR_LIGHTGREEN, 23);
-        draw_ascii_at(0, 23, current_filename, 1, COLOR_LIGHTGREEN, 16);
+        draw_ascii_at(0, 23, current_filename, 1, COLOR_LIGHTGREEN, 15);
+        if (doc_modified) draw_str_at(0, 38, "*", 1, COLOR_LIGHTGREEN, 1);
         draw_str_at(0, 40, "   Ln:0001 Col:001   ", 1, COLOR_LIGHTGREEN, 21);
         draw_str_at(0, 61, net_connected ? "[TCP-NET] " : "[LOCAL]   ", 1, COLOR_LIGHTGREEN, 10);
         draw_str_at(0, 71, mode_long, 1, COLOR_LIGHTGREEN, 9);
@@ -478,11 +484,14 @@ void editor_show_progress(uint16_t cur, uint16_t total) {
     poke_rev_u16_4(col + 5, total);
 }
 
-// Determines line color: Light Green (13) for Markdown headings (#), quotes (>), or code fences (```), Green (5) for body
+// Determines line color: Light Green (13) for Markdown headings (#), quotes (>), code fences (`), or list items (- / *)
 static uint8_t get_line_color(const LineSlot *slot) {
     if (slot->len > 0) {
         uint8_t c0 = (uint8_t)slot->text[0];
         if (c0 == 0x23 || c0 == 0x3E || c0 == 0x60) { // '#', '>', '`'
+            return COLOR_LIGHTGREEN;
+        }
+        if ((c0 == 0x2D || c0 == 0x2A) && slot->len > 1 && slot->text[1] == 0x20) { // '- ', '* '
             return COLOR_LIGHTGREEN;
         }
     }
@@ -608,7 +617,7 @@ static uint8_t adjust_viewport(void) {
 }
 
 // Fast 1-row screen scroll (down=0: rows 2..23 -> 1..22; down=1: rows 1..22 -> 2..23)
-static void scroll_screen_one(uint8_t down) {
+static void scroll_screen_one(uint8_t down, uint8_t old_col) {
     uint8_t target_srow = down ? 1 : 23;
     uint16_t old_line   = down ? (cur_line + 1) : (cur_line - 1);
     uint16_t scr_src    = down ? 40 : 80;
@@ -616,8 +625,23 @@ static void scroll_screen_one(uint8_t down) {
     uint16_t bmp_src    = down ? 320 : 640;
     uint16_t bmp_dst    = down ? 640 : 320;
 
-    // Un-highlight cursor on the old edge row before shifting
-    render_single_row(target_srow, old_line);
+    // Un-highlight just the 1 cursor cell on the old edge row before shifting
+    if (old_col >= view_left_col) {
+        uint8_t old_x = old_col - view_left_col;
+        if (old_x < screen_cols) {
+            uint8_t lcol;
+            doc_read_line(old_line, &scratch_slot);
+            lcol = get_line_color(&scratch_slot);
+            if (display_mode == DISP_40) {
+                uint16_t roff = row_offsets[target_srow] + old_x;
+                SCREEN_MEM[roff] ^= 0x80;
+                COLOR_MEM[roff]   = lcol;
+            } else {
+                gfx_xor_cursor(target_srow, old_x, lcol);
+            }
+        }
+    }
+
     if (display_mode == DISP_40) {
         memmove(&SCREEN_MEM[scr_dst], &SCREEN_MEM[scr_src], 22 * 40);
         memmove(&COLOR_MEM[scr_dst],  &COLOR_MEM[scr_src],  22 * 40);
@@ -953,15 +977,15 @@ static void move_cursor_horiz_fast(uint8_t old_col, uint8_t new_col) {
 }
 
 // Fast update when cursor moves vertically from old_line to cur_line
-static void move_cursor_vert_fast(uint16_t old_line) {
+static void move_cursor_vert_fast(uint16_t old_line, uint8_t old_col) {
     uint8_t scroll_res = adjust_viewport();
     if (scroll_res == 3) {
         render_viewport();
     } else if (!wrap_mode) {
         if (scroll_res == 1) {
-            scroll_screen_one(0);
+            scroll_screen_one(0, old_col);
         } else if (scroll_res == 2) {
-            scroll_screen_one(1);
+            scroll_screen_one(1, old_col);
         } else {
             uint8_t old_srow = (uint8_t)(VIEW_TOP_ROW + (old_line - view_top_line));
             uint8_t new_srow = (uint8_t)(VIEW_TOP_ROW + (cur_line - view_top_line));
@@ -1081,7 +1105,7 @@ static void handle_backspace(void) {
         --active_slot.len;
         --cur_col;
         active_dirty = 1;
-        doc_modified = 1;
+        set_doc_modified(1);
         refresh_active_line();
     } else if (cur_line > 0) {
         // Join with previous line (preserving any overflow beyond MAX_LINE_LEN on cur_line)
@@ -1117,7 +1141,7 @@ static void handle_backspace(void) {
         --cur_line;
         load_active_line();
         cur_col = prev_old_len;
-        doc_modified = 1;
+        set_doc_modified(1);
         render_viewport();
     }
 }
@@ -1130,7 +1154,7 @@ static void handle_delete(void) {
         }
         --active_slot.len;
         active_dirty = 1;
-        doc_modified = 1;
+        set_doc_modified(1);
         refresh_active_line();
     } else if (cur_line + 1 < num_lines) {
         // Forward-delete at end of line: pull text from cur_line + 1 onto cur_line
@@ -1140,7 +1164,7 @@ static void handle_delete(void) {
         if (scratch_slot.len == 0) {
             flush_active_line();
             doc_delete_line(cur_line + 1);
-            doc_modified = 1;
+            set_doc_modified(1);
             render_viewport();
             return;
         }
@@ -1165,41 +1189,173 @@ static void handle_delete(void) {
         } else {
             doc_delete_line(cur_line + 1);
         }
-        doc_modified = 1;
+        set_doc_modified(1);
         render_viewport();
     }
 }
 
+static uint8_t confirm_discard_changes(void) {
+    uint8_t k;
+    if (!doc_modified) return 1;
+    editor_set_status("Unsaved! Discard? Y/N");
+    k = cgetc();
+    if (k == 'y' || k == 'Y') {
+        return 1;
+    }
+    editor_set_status("Canceled.");
+    return 0;
+}
+
 static void handle_return(void) {
     uint8_t rem_len = active_slot.len - cur_col;
+    uint8_t indent = 0;
+    uint8_t prefix_len = 0;
 
     if (num_lines >= MAX_LINES) {
         editor_set_status("Max lines reached!");
         return;
     }
 
+    while (indent < active_slot.len && indent < 16 && active_slot.text[indent] == ' ') {
+        ++indent;
+    }
+    if (cur_col >= indent) {
+        prefix_len = indent;
+        if (active_slot.len >= indent + 2 && cur_col > indent + 2 &&
+            (active_slot.text[indent] == '-' || active_slot.text[indent] == '*') &&
+            active_slot.text[indent + 1] == ' ') {
+            prefix_len = indent + 2;
+        }
+    }
+    if ((uint16_t)prefix_len + rem_len > MAX_LINE_LEN) {
+        prefix_len = 0;
+    }
+
     memset(&scratch_slot, 0, sizeof(scratch_slot));
+    if (prefix_len > 0) {
+        memcpy(scratch_slot.text, active_slot.text, prefix_len);
+    }
     if (rem_len > 0) {
-        memcpy(scratch_slot.text, &active_slot.text[cur_col], rem_len);
-        scratch_slot.len = rem_len;
+        memcpy(&scratch_slot.text[prefix_len], &active_slot.text[cur_col], rem_len);
         active_slot.len = cur_col;
     }
+    scratch_slot.len = prefix_len + rem_len;
     active_dirty = 1;
     flush_active_line();
 
     if (doc_insert_line(cur_line + 1, &scratch_slot)) {
         ++cur_line;
-        cur_col = 0;
+        cur_col = prefix_len;
         load_active_line();
-        doc_modified = 1;
+        set_doc_modified(1);
         render_viewport();
     }
 }
 
+static void action_find(uint8_t prompt_user) {
+    uint16_t start_line = cur_line;
+    uint8_t start_col = (cur_col < active_slot.len) ? (cur_col + 1) : active_slot.len;
+    uint8_t slen;
+    uint16_t line_idx;
+
+    if (prompt_user || last_search[0] == '\0') {
+        if (!prompt_input("Find: ", last_search, 31)) {
+            editor_set_status("Search canceled.");
+            return;
+        }
+    }
+    slen = (uint8_t)strlen(last_search);
+    if (slen == 0) return;
+
+    flush_active_line();
+    for (line_idx = start_line; line_idx < num_lines; ++line_idx) {
+        uint8_t col_start = (line_idx == start_line) ? start_col : 0;
+        uint8_t c;
+        if (line_idx == cur_line) {
+            memcpy(&scratch_slot, &active_slot, sizeof(LineSlot));
+        } else {
+            doc_read_line(line_idx, &scratch_slot);
+        }
+        if (scratch_slot.len >= slen && col_start <= scratch_slot.len - slen) {
+            for (c = col_start; c <= scratch_slot.len - slen; ++c) {
+                if (memcmp(&scratch_slot.text[c], last_search, slen) == 0) {
+                    cur_line = line_idx;
+                    cur_col = c;
+                    load_active_line();
+                    render_viewport();
+                    editor_set_status("Found (Ctrl+G:next)");
+                    return;
+                }
+            }
+        }
+    }
+    editor_set_status("Not found.");
+}
+
+static void action_copy_line(void) {
+    if (!reu_present) {
+        editor_set_status("Need REU.");
+        return;
+    }
+    reu_stash(&active_slot, 0, REU_CLIP_OFFSET, sizeof(LineSlot));
+    has_clipboard = 1;
+    editor_set_status("Line copied.");
+}
+
+static void action_cut_line(void) {
+    if (!reu_present) {
+        editor_set_status("Need REU.");
+        return;
+    }
+    reu_stash(&active_slot, 0, REU_CLIP_OFFSET, sizeof(LineSlot));
+    has_clipboard = 1;
+    if (num_lines > 1) {
+        doc_delete_line(cur_line);
+        if (cur_line >= num_lines) {
+            cur_line = num_lines - 1;
+        }
+        load_active_line();
+        if (cur_col > active_slot.len) {
+            cur_col = active_slot.len;
+        }
+    } else {
+        memset(&active_slot, 0, sizeof(LineSlot));
+        active_dirty = 1;
+        cur_col = 0;
+    }
+    set_doc_modified(1);
+    render_viewport();
+    editor_set_status("Line cut.");
+}
+
+static void action_paste_line(void) {
+    if (!reu_present || !has_clipboard) {
+        editor_set_status("Empty.");
+        return;
+    }
+    if (num_lines >= MAX_LINES) {
+        editor_set_status("Max lines reached!");
+        return;
+    }
+    flush_active_line();
+    reu_fetch(&scratch_slot, 0, REU_CLIP_OFFSET, sizeof(LineSlot));
+    if (doc_insert_line(cur_line + 1, &scratch_slot)) {
+        ++cur_line;
+        cur_col = 0;
+        load_active_line();
+        set_doc_modified(1);
+        render_viewport();
+        editor_set_status("Line pasted.");
+    }
+}
+
 static void action_server_browser(void) {
-    static char files[18][48];
-    uint8_t count, sel = 0, i, k;
+    static char files[14][48];
+    uint8_t count, sel = 0, page_top = 0, i, k;
+    const uint8_t page_size = 7;
     uint8_t list_w = (display_mode == DISP_40) ? 33 : 46;
+
+    if (!confirm_discard_changes()) return;
 
     flush_active_line();
     editor_set_status("Connecting to Windows MD Server...");
@@ -1209,7 +1365,7 @@ static void action_server_browser(void) {
         return;
     }
 
-    count = net_list_files(files, 18);
+    count = net_list_files(files, 14);
     if (count == 0xFF) {
         editor_set_status("Error listing server directory!");
         return;
@@ -1222,24 +1378,43 @@ static void action_server_browser(void) {
     for (i = VIEW_TOP_ROW; i <= VIEW_BOT_ROW; ++i) {
         fill_row(i, 32, COLOR_GREEN);
     }
-    draw_str_at(2, 2, "=== WINDOWS 11 MARKDOWN SERVER ===", 0, COLOR_LIGHTGREEN, 36);
-    draw_str_at(3, 2, "Select file (CRSR Up/Dn, RETURN, <-):", 0, COLOR_GREEN, 37);
-
-    for (i = 0; i < count; ++i) {
-        uint8_t is_sel = (i == sel) ? 1 : 0;
-        uint8_t col = is_sel ? COLOR_LIGHTGREEN : COLOR_GREEN;
-        fill_row(5 + i, is_sel ? (32 | 0x80) : 32, col);
-        draw_str_at(5 + i, 3, is_sel ? " > " : "   ", is_sel, col, 3);
-        draw_ascii_at(5 + i, 6, files[i], is_sel, col, list_w);
-    }
+    draw_str_at(2, 2, "=== WINDOWS MD SERVER ===", 0, COLOR_LIGHTGREEN, 25);
+    draw_str_at(3, 2, "Up/Dn PgUp/Dn RET:Open", 0, COLOR_GREEN, 22);
 
     while (1) {
-        uint8_t prev_sel = sel;
+        uint8_t end_idx;
+        while (sel < page_top) {
+            page_top -= page_size;
+        }
+        while (sel >= page_top + page_size) {
+            page_top += page_size;
+        }
+        end_idx = page_top + page_size;
+        if (end_idx > count) end_idx = count;
+
+        for (i = 0; i < page_size; ++i) {
+            uint8_t idx = page_top + i;
+            uint8_t row = 5 + i;
+            if (idx < end_idx) {
+                uint8_t is_sel = (idx == sel) ? 1 : 0;
+                uint8_t col = is_sel ? COLOR_LIGHTGREEN : COLOR_GREEN;
+                fill_row(row, is_sel ? (32 | 0x80) : 32, col);
+                draw_str_at(row, 3, is_sel ? " > " : "   ", is_sel, col, 3);
+                draw_ascii_at(row, 6, files[idx], is_sel, col, list_w);
+            } else {
+                fill_row(row, 32, COLOR_GREEN);
+            }
+        }
+
         k = cgetc();
         if (k == 0x11 && sel + 1 < count) { // CRSR DOWN
             ++sel;
         } else if (k == 0x91 && sel > 0) {  // CRSR UP
             --sel;
+        } else if (k == 0x8B && page_top + page_size < count) { // Page Down
+            sel = (sel + page_size < count) ? (sel + page_size) : (count - 1);
+        } else if (k == 0x8A && page_top >= page_size) { // Page Up
+            sel = (sel >= page_size) ? (sel - page_size) : 0;
         } else if (k == 0x0D) {             // RETURN -> Load selected file!
             strncpy(current_filename, files[sel], 47);
             current_filename[47] = '\0';
@@ -1249,7 +1424,7 @@ static void action_server_browser(void) {
                 cur_col = 0;
                 view_top_line = 0;
                 view_left_col = 0;
-                doc_modified = 0;
+                set_doc_modified(0);
                 load_active_line();
                 editor_set_status("Loaded from Windows MD Server!");
             } else {
@@ -1264,22 +1439,13 @@ static void action_server_browser(void) {
             render_viewport();
             return;
         }
-
-        if (sel != prev_sel) {
-            fill_row(5 + prev_sel, 32, COLOR_GREEN);
-            draw_str_at(5 + prev_sel, 3, "   ", 0, COLOR_GREEN, 3);
-            draw_ascii_at(5 + prev_sel, 6, files[prev_sel], 0, COLOR_GREEN, list_w);
-
-            fill_row(5 + sel, 32 | 0x80, COLOR_LIGHTGREEN);
-            draw_str_at(5 + sel, 3, " > ", 1, COLOR_LIGHTGREEN, 3);
-            draw_ascii_at(5 + sel, 6, files[sel], 1, COLOR_LIGHTGREEN, list_w);
-        }
     }
 }
 
 static void action_load_file(void) {
     char name_buf[48];
     uint8_t res;
+    if (!confirm_discard_changes()) return;
     flush_active_line();
     strncpy(name_buf, current_filename, sizeof(name_buf));
     name_buf[47] = '\0';
@@ -1298,7 +1464,7 @@ static void action_load_file(void) {
             cur_col = 0;
             view_top_line = 0;
             view_left_col = 0;
-            doc_modified = 0;
+            set_doc_modified(0);
             load_active_line();
             editor_set_status("Loaded from Windows Server!");
             top_bar_dirty = 1;
@@ -1322,7 +1488,7 @@ static void action_load_file(void) {
         cur_col = 0;
         view_top_line = 0;
         view_left_col = 0;
-        doc_modified = 0;
+        set_doc_modified(0);
         load_active_line();
         editor_set_status("Loaded from C64 Drive 8.");
         top_bar_dirty = 1;
@@ -1347,7 +1513,7 @@ static void action_save_file(void) {
 
     editor_set_status("Uploading to Windows Server...");
     if (net_ping() && net_upload_doc(current_filename)) {
-        doc_modified = 0;
+        set_doc_modified(0);
         editor_set_status("Saved to Windows 11 Server!");
         draw_top_bar_full();
         return;
@@ -1355,7 +1521,7 @@ static void action_save_file(void) {
 
     editor_set_status("Saving to C64 Drive 8...");
     if (disk_save_doc(current_filename)) {
-        doc_modified = 0;
+        set_doc_modified(0);
         editor_set_status("Saved to C64 Drive 8.");
     } else {
         editor_set_status("Save failed (Server & Drive 8)!");
@@ -1496,6 +1662,7 @@ static void action_page_down(void) {
 }
 
 static void action_new_doc(void) {
+    if (!confirm_discard_changes()) return;
     flush_active_line();
     doc_clear();
     petscii_to_ascii_str(current_filename, "untitled.md", 31);
@@ -1529,13 +1696,14 @@ static void action_help_screen(void) {
     draw_str_at(12, 2, "Tab+Up / Tab+Dn   : Page Up / Down", 0, COLOR_GREEN, 36);
     draw_str_at(13, 2, "HOME / END        : Line Start / End", 0, COLOR_GREEN, 36);
     draw_str_at(14, 2, "Ctrl+Left / Right : Line Start / End", 0, COLOR_GREEN, 36);
-    draw_str_at(15, 2, "Bksp/Del / Ins    : Delete / Ins Spc", 0, COLOR_GREEN, 36);
-    draw_str_at(16, 2, "ESC               : Cancel Prompt", 0, COLOR_GREEN, 36);
+    draw_str_at(15, 2, "Ctrl+F/G : Find/Next", 0, COLOR_GREEN, 20);
+    draw_str_at(16, 2, "Ctrl+K/Y/B: Cut/Cp/Pst", 0, COLOR_GREEN, 22);
+    draw_str_at(17, 2, "Del/ESC  : Del/Cancel", 0, COLOR_GREEN, 21);
 
-    draw_str_at(18, 1, "[Markdown Symbols (Direct or Tab+1..7)]", 0, COLOR_LIGHTGREEN, 39);
-    draw_str_at(19, 2, "Tab+1 / ` : ` Backtick  Tab+2 / ~ : ~", 0, COLOR_GREEN, 37);
-    draw_str_at(20, 2, "Tab+3 / _ : _ Underscr  Tab+4/5   : {}", 0, COLOR_GREEN, 38);
-    draw_str_at(21, 2, "Tab+6 / | : | Pipe      Tab+7 / \\ : \\", 0, COLOR_GREEN, 37);
+    draw_str_at(19, 1, "[Markdown Symbols (Direct or Tab+1..7)]", 0, COLOR_LIGHTGREEN, 39);
+    draw_str_at(20, 2, "Tab+1 / ` : ` Backtick  Tab+2 / ~ : ~", 0, COLOR_GREEN, 37);
+    draw_str_at(21, 2, "Tab+3 / _ : _ Underscr  Tab+4/5   : {}", 0, COLOR_GREEN, 38);
+    draw_str_at(22, 2, "Tab+6 / | : | Pipe      Tab+7 / \\ : \\", 0, COLOR_GREEN, 37);
 
     editor_set_status("Press ANY KEY to return to editor...");
     (void)cgetc();
@@ -1620,6 +1788,7 @@ void editor_run(void) {
         uint8_t k = editor_get_key();
         uint8_t ascii;
         uint16_t old_line;
+        uint8_t old_col = cur_col;
 
         switch (k) {
             case KEY_DOC_TOP: // Ctrl + Up Arrow -> Jump to top of document
@@ -1674,7 +1843,7 @@ void editor_run(void) {
                     ++cur_line;
                     load_active_line();
                     cur_col = 0;
-                    move_cursor_vert_fast(old_line);
+                    move_cursor_vert_fast(old_line, old_col);
                 }
                 break;
 
@@ -1687,7 +1856,7 @@ void editor_run(void) {
                     --cur_line;
                     load_active_line();
                     cur_col = active_slot.len;
-                    move_cursor_vert_fast(old_line);
+                    move_cursor_vert_fast(old_line, old_col);
                 }
                 break;
 
@@ -1728,14 +1897,14 @@ void editor_run(void) {
                                 cur_col = row0_end - 1;
                             }
                         }
-                        move_cursor_vert_fast(old_line);
+                        move_cursor_vert_fast(old_line, old_col);
                     }
                 } else if (cur_line + 1 < num_lines) {
                     old_line = cur_line;
                     flush_active_line();
                     ++cur_line;
                     load_active_line();
-                    move_cursor_vert_fast(old_line);
+                    move_cursor_vert_fast(old_line, old_col);
                 }
                 break;
 
@@ -1764,14 +1933,14 @@ void editor_run(void) {
                         } else {
                             cur_col = 0;
                         }
-                        move_cursor_vert_fast(old_line);
+                        move_cursor_vert_fast(old_line, old_col);
                     }
                 } else if (cur_line > 0) {
                     old_line = cur_line;
                     flush_active_line();
                     --cur_line;
                     load_active_line();
-                    move_cursor_vert_fast(old_line);
+                    move_cursor_vert_fast(old_line, old_col);
                 }
                 break;
 
@@ -1784,7 +1953,7 @@ void editor_run(void) {
                     cur_line = 0;
                     cur_col = 0;
                     load_active_line();
-                    move_cursor_vert_fast(old_line);
+                    move_cursor_vert_fast(old_line, old_col);
                 }
                 break;
 
@@ -1815,6 +1984,26 @@ void editor_run(void) {
 
             case 0x0D: // RETURN
                 handle_return();
+                break;
+
+            case 0x06: // Ctrl+F -> Find
+                action_find(1);
+                break;
+
+            case 0x07: // Ctrl+G -> Find Next
+                action_find(0);
+                break;
+
+            case 0x0B: // Ctrl+K -> Cut line to REU clipboard
+                action_cut_line();
+                break;
+
+            case 0x19: // Ctrl+Y -> Copy line to REU clipboard
+                action_copy_line();
+                break;
+
+            case 0x02: // Ctrl+B -> Paste line from REU clipboard
+                action_paste_line();
                 break;
 
             case 0x85: // F1 -> Load File

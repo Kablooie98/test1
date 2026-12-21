@@ -22,15 +22,13 @@ tmpB       = regsave + 1
 tmpA       = regsave + 2
 row_k      = regsave + 3
 
-        .segment "RODATA"
+        .segment "CODE"
 ft_lo:
         .byte <(_font5x8_r0), <(_font5x8_r1), <(_font5x8_r2), <(_font5x8_r3)
         .byte <(_font5x8_r4), <(_font5x8_r5), <(_font5x8_r6), <(_font5x8_r7)
 ft_hi:
         .byte >(_font5x8_r0), >(_font5x8_r1), >(_font5x8_r2), >(_font5x8_r3)
         .byte >(_font5x8_r4), >(_font5x8_r5), >(_font5x8_r6), >(_font5x8_r7)
-
-        .segment "CODE"
 
 _bmp64_render_groups:
         sta avail_left          ; avail (uint8_t) in A
