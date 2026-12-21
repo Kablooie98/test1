@@ -10,7 +10,7 @@ Remove-Item "D:\Dev\C64\build\screen.png" -ErrorAction SilentlyContinue
 Remove-Item "D:\Dev\C64\build\srv_test.log" -ErrorAction SilentlyContinue
 
 # 1. Start the Windows 11 TCP Markdown Server on 127.0.0.1:25233
-$srv = Start-Process powershell.exe -ArgumentList "-ExecutionPolicy", "Bypass", "-File", "D:\Dev\C64\server\md_server.ps1", "-Port", "25233" -PassThru -WindowStyle Hidden -RedirectStandardOutput "D:\Dev\C64\build\srv_test.log"
+$srv = Start-Process -FilePath "D:\Dev\C64\build\MdServer.exe" -ArgumentList "D:\Dev\C64\server\sample_docs", "25233" -PassThru -WindowStyle Hidden -RedirectStandardOutput "D:\Dev\C64\build\srv_test.log"
 Start-Sleep -Milliseconds 600
 
 # 2. Launch VICE x64sc
